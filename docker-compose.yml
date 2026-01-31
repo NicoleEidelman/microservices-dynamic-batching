@@ -1,0 +1,77 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: demo_postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    container_name: demo_redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    image: python:3.12-slim
+    container_name: demo_migrate
+    working_dir: /migrations
+    env_file: .env
+    volumes:
+      - ./migrations:/migrations
+      - ./common:/common
+    command: >
+      sh -c "
+        pip install uv &&
+        uv pip install --system alembic==1.13.3 sqlalchemy==2.0.46 psycopg==3.2.3 psycopg-binary==3.2.3 pydantic-settings==2.6.1 asyncpg==0.29.0 &&
+        alembic upgrade head
+      "
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    build: ./api_gateway
+    container_name: demo_api
+    env_file: .env
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./common:/app/common
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  worker:
+    build: ./worker_service
+    container_name: demo_worker
+    env_file: .env
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./common:/app/common
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
