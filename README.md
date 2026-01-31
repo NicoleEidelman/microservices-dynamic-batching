@@ -1,162 +1,166 @@
-# Microservices Demo - Dynamic Batching
+# microservices-dynamic-batching
 
-## Overview
+A production-ready microservices demo built around **dynamic micro-batching** — the same core optimization pattern used in GPU inference pipelines.
 
-This project demonstrates a microservices architecture with **dynamic micro-batching** - a pattern commonly used in AI/GPU systems to improve resource utilization.
-
-### Key Features
-
-- ✅ **API Gateway** (FastAPI) - receives jobs, stores in Postgres, enqueues to Redis
-- ✅ **Worker Service** - consumes from queue with dynamic batching
-- ✅ **Redis Queue** - decouples ingestion from processing
-- ✅ **PostgreSQL** - source of truth for job state
-- ✅ **Alembic Migrations** - production-grade schema management
-- ✅ **Structured Logging** (JSON) - observability ready
-- ✅ **Dynamic Batching** - adjusts batch size based on load
-
----
-
-## Why This Matters
-
-In AI/GPU systems, the biggest cost savings come not from the compute itself, but from **how you feed it**.
-
-This demo shows the same principle at the system level:
-- Instead of scaling out immediately → improve utilization first
-- Dynamic batching based on queue depth
-- Measurement, not guesswork
-
-**In production:** Replace `process_batch()` with your GPU runtime.
+The system measures queue depth in real-time and adapts its batching strategy accordingly: small, fast batches under low load; large, efficient batches under high load. No static configuration, no guesswork.
 
 ---
 
 ## Architecture
+
 ```
 Client
-  ↓
-API Gateway (FastAPI:8000)
-  ↓
+  ↓  POST /jobs
+API Gateway (FastAPI :8000)
+  ↓  enqueue
 Redis Queue
-  ↓
-Worker (FastAPI:8001, dynamic batching)
-  ↓
+  ↓  consume + dynamic batch
+Worker Service (FastAPI :8001)
+  ↓  persist
 PostgreSQL
 ```
 
-### Dynamic Batching Logic
-
-- **Low load** (queue < 50): batch_size=8, window=5ms → optimize latency
-- **High load** (queue > 50): batch_size=64, window=20ms → optimize throughput
+**API Gateway** — receives jobs, persists state to Postgres, pushes to Redis.  
+**Worker** — polls Redis, measures queue depth, collects a batch, processes, writes results back.  
+**Redis** — decouples ingestion from processing. The worker never blocks the API.  
+**PostgreSQL** — single source of truth. Every job has a lifecycle: `queued → processing → done`.
 
 ---
 
-## Quick Start
+## The Interesting Part: Dynamic Batching
 
-### Prerequisites
-- Docker & Docker Compose
+```python
+# worker/batching.py
+def choose_mode(queue_len: int) -> tuple[int, int]:
+    if queue_len > 50:
+        return 64, 20   # high load  → big batch, 20ms window
+    return 8, 5         # low load   → small batch, 5ms window
+```
 
-### Run
+The worker doesn't guess. It checks `LLEN` on the Redis queue, picks a strategy, and collects messages until either the batch is full or the time window closes — whichever comes first.
+
+This is the same trade-off that matters at the GPU level: latency vs. throughput, decided per-cycle based on actual load.
+
+In production, swap `process_batch()` for your GPU runtime. The batching logic, state management, and observability stay exactly the same.
+
+---
+
+## Running It
+
+The only dependency is Docker.
+
 ```bash
+git clone https://github.com/NicoleEidelman/microservices-dynamic-batching.git
+cd microservices-dynamic-batching
 docker compose up --build
 ```
 
-### Create a Job
+Interactive API docs: [http://localhost:8000/docs](http://localhost:8000/docs)
+
+---
+
+## Testing
+
+**Create a job:**
 ```bash
 curl -X POST http://localhost:8000/jobs \
   -H "Content-Type: application/json" \
   -d '{"id":"job-1","payload":"hello world"}'
 ```
 
-### Check Status
+**Check result** (after ~1 second):
 ```bash
 curl http://localhost:8000/jobs/job-1
+# {"id":"job-1","payload":"hello world","status":"done","result":"HELLO WORLD"}
 ```
 
-### Endpoints
-- API Health: http://localhost:8000/health
-- Worker Health: http://localhost:8001/health
-- API Metrics: http://localhost:8000/metrics
+**Trigger high-load mode** — send 100 jobs rapidly and watch batch_size jump to 64 in the logs:
+```bash
+for /L %i in (1,1,100) do curl -X POST http://localhost:8000/jobs \
+  -H "Content-Type: application/json" \
+  -d "{\"id\":\"load-%i\",\"payload\":\"test %i\"}"
+```
+
+---
+
+## Observability
+
+Every request and batch operation is logged as structured JSON with a correlation ID:
+
+```json
+{
+  "service": "worker-service",
+  "event": "batch_collected",
+  "batch_size": 64,
+  "queue_len": 87,
+  "timestamp": "2026-01-31T18:35:06Z",
+  "level": "info"
+}
+```
+
+Prometheus metrics are exposed at `/metrics` on both services — ready to wire into Grafana or any standard monitoring stack.
 
 ---
 
 ## Project Structure
+
 ```
-microservices-demo/
-├── common/              # Shared code (models, schemas, config)
-├── migrations/          # Alembic database migrations
-├── api_gateway/         # API service
+├── common/                   # Shared across services
+│   ├── settings.py           # Pydantic config (from .env)
+│   ├── db.py                 # Async SQLAlchemy session
+│   ├── models.py             # Job ORM model
+│   ├── schemas.py            # Pydantic request/response DTOs
+│   └── logging_conf.py       # structlog JSON setup
+│
+├── migrations/               # Alembic — schema versioning
+│
+├── api_gateway/
 │   └── app/
-│       ├── middleware/  # Logging, correlation IDs
-│       └── routes/      # Endpoints
-└── worker_service/      # Background worker
-    └── app/
-        └── worker/
-            ├── batching.py   # Dynamic batch logic
-            └── consumer.py   # Main worker loop
+│       ├── main.py
+│       ├── middleware/       # Request logging + correlation IDs
+│       └── routes/           # POST /jobs, GET /jobs/{id}, /health, /metrics
+│
+├── worker_service/
+│   └── app/
+│       ├── main.py
+│       └── worker/
+│           ├── batching.py   # Dynamic batch size + time window logic
+│           └── consumer.py   # Redis consumer loop
+│
+├── docker-compose.yml
+├── .env
+└── README.md
 ```
 
 ---
 
-## What's Left Out (Intentionally)
+## Why This Pattern Matters
 
-To keep this focused, I've excluded:
-- ❌ Dead Letter Queue (DLQ)
-- ❌ Retry logic with exponential backoff
-- ❌ Comprehensive metrics/tracing
-- ❌ Authentication/authorization
+The expensive part of running AI workloads isn't the compute — it's the **utilization**. A GPU sitting at 30% occupancy while waiting for the next request is wasted money. The fix isn't always "add more GPUs." Often it's "batch smarter."
 
-These are natural next steps for production.
-
----
-
-## Technical Stack
-
-- **FastAPI** 0.115.6 - Modern async web framework
-- **SQLAlchemy** 2.0.46 - Async ORM
-- **Alembic** 1.13.3 - Database migrations
-- **Redis** 7 - Queue/cache
-- **PostgreSQL** 16 - Relational database
-- **structlog** 24.4.0 - Structured logging
-- **Prometheus** - Metrics (basic)
-
----
-
-## Logs Example
-```json
-{
-  "service": "api-gateway",
-  "request_id": "8f9c1b7a",
-  "path": "/jobs",
-  "method": "POST",
-  "event": "job_created_and_enqueued",
-  "job_id": "job-1",
-  "level": "info",
-  "timestamp": "2026-01-31T12:01:22Z"
-}
-```
-
----
-
-## Connection to GPU Systems
-
-This pattern directly applies to GPU batch inference:
-
-| System Level | GPU Level |
-|--------------|-----------|
+| This demo | GPU equivalent |
+|-----------|----------------|
 | Redis queue | Work queue |
-| Worker | CUDA kernel |
-| Batch size | Launch config |
-| Latency vs throughput | Occupancy vs responsiveness |
-| Dynamic batching | Adaptive scheduling |
+| Worker loop | Kernel launch loop |
+| `queue_len > 50` | Occupancy threshold |
+| batch_size 8 → 64 | Launch configuration |
+| 5ms → 20ms window | Scheduling latency budget |
 
 ---
 
-## Next Steps
+## What's Deliberately Excluded
 
-If this is relevant to your work, I can extend it with:
-- Integration point for GPU runtime (replace `process_batch()`)
-- More sophisticated scheduling (priority queues, SLA-aware batching)
+Kept the scope tight so the core pattern is clear:
+
+- Dead Letter Queue / retry logic
+- Auth / rate limiting
 - Distributed tracing (OpenTelemetry)
-- Metrics dashboard (Grafana)
+- Grafana dashboard
+
+Each of these is a straightforward extension on top of what's here.
 
 ---
 
+## Stack
+
+FastAPI · SQLAlchemy (async) · Alembic · Redis · PostgreSQL · structlog · Prometheus · Docker Compose
